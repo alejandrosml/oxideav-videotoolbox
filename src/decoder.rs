@@ -53,12 +53,13 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
 use oxideav_bitstream::h264::stream::H264Parser;
 use oxideav_core::{
     CodecId, CodecParameters, ColorRange, ColorSignal, Decoder, Error, Frame, Packet, PixelFormat,
-    Result, VideoFrame,
+    Result,
 };
 
 use crate::blob;
@@ -69,9 +70,8 @@ use crate::nalparse::{
 };
 use crate::pixbuf;
 use crate::shape::{Shape, ShapeTracker};
-use crate::sys::{
-    self, CMSampleTimingInfo, CMTime, K_CV_PIXEL_BUFFER_LOCK_FLAGS_READ_ONLY, K_OS_STATUS_NO_ERROR,
-};
+use crate::surface;
+use crate::sys::{self, CMSampleTimingInfo, CMTime, K_OS_STATUS_NO_ERROR};
 
 // ─────────────────────────── NAL unit framing ─────────────────────────────────
 
@@ -573,16 +573,19 @@ fn parse_vvcc(buf: &[u8]) -> Option<ParamSets> {
 
 // ─────────────────────────── Callback state ───────────────────────────────────
 
-/// A decoded picture as the output callback files it: the frame, the
+/// A decoded picture as the output callback files it: the frame (a copy,
+/// or the pixel buffer itself when the consumer asked for it), the
 /// label VideoToolbox delivered it in, the buffer's `(width, height)`
 /// and the sequence stamp it was submitted with.
-type Delivered = (VideoFrame, PixelFormat, (u32, u32), Option<i64>);
+type Delivered = (Frame, PixelFormat, (u32, u32), Option<i64>);
 
 struct CallbackState {
     /// Decoded pictures with the label VideoToolbox delivered them in,
     /// the buffer's `(width, height)` and the sequence stamp they were
     /// submitted with.
     frames: VecDeque<Delivered>,
+    /// Keep the pixel buffers instead of copying them (see `surface`).
+    surfaces: bool,
     error: Option<String>,
     /// Status saying the session is gone (see `sys::is_session_lost`).
     lost: Option<i32>,
@@ -592,6 +595,7 @@ impl CallbackState {
     fn new() -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             frames: VecDeque::new(),
+            surfaces: false,
             error: None,
             lost: None,
         }))
@@ -630,9 +634,9 @@ unsafe extern "C" fn decomp_callback(
         ));
         return;
     }
-    if image_buffer.is_null() {
+    let Some(image_buffer) = NonNull::new(image_buffer) else {
         return;
-    }
+    };
 
     let vt = match sys::vtable() {
         Ok(v) => v,
@@ -642,18 +646,7 @@ unsafe extern "C" fn decomp_callback(
         }
     };
 
-    let ret = unsafe { (vt.cv_pb_lock)(image_buffer, K_CV_PIXEL_BUFFER_LOCK_FLAGS_READ_ONLY) };
-    if ret != 0 {
-        guard.error = Some(format!(
-            "CVPixelBufferLockBaseAddress: {}",
-            sys::describe_os_status(ret)
-        ));
-        return;
-    }
-    let frame = unsafe { pixbuf::pixel_buffer_to_frame(vt, image_buffer) };
-    unsafe { (vt.cv_pb_unlock)(image_buffer, K_CV_PIXEL_BUFFER_LOCK_FLAGS_READ_ONLY) };
-
-    match frame {
+    match unsafe { surface::capture(vt, image_buffer, guard.surfaces) } {
         Ok((f, label, dims)) => {
             // The CMTime handed back is the sequence stamp the sample was
             // submitted with.
@@ -669,7 +662,8 @@ unsafe extern "C" fn decomp_callback(
 // ─────────────────────────── Session creation ─────────────────────────────────
 
 /// Create the decompression session for `fmt_desc`, asking for the
-/// negotiated output pixel format (`request`).
+/// negotiated output pixel format (`request`), in buffers the GPU can
+/// share when `surfaces`.
 ///
 /// `hw_mode` (from `options["hardware"]`) selects the optional
 /// video-decoder-specification dictionary
@@ -679,20 +673,14 @@ fn create_vt_session(
     vt: &sys::Vtable,
     fmt_desc: sys::CMVideoFormatDescriptionRef,
     request: u32,
+    surfaces: bool,
     state: &Arc<Mutex<CallbackState>>,
     hw_mode: Option<HardwareMode>,
 ) -> Result<sys::VTDecompressionSessionRef> {
-    let pixel_fmt_num = unsafe { sys::cf_number_i32(vt, request as i32) };
-    // Keyed by the framework's own `kCVPixelBufferPixelFormatTypeKey`
-    // constant (a CFString built from the symbol's *name* never matches
-    // and the request is silently ignored).
-    let dest_attrs = unsafe {
-        sys::cf_dict1(
-            vt,
-            vt.cv_pixel_format_type_key,
-            pixel_fmt_num as sys::CFTypeRef,
-        )
-    };
+    if let Ok(mut g) = state.lock() {
+        g.surfaces = surfaces;
+    }
+    let dest_attrs = unsafe { surface::destination_attributes(vt, request, surfaces) };
 
     let state_raw = Arc::as_ptr(state) as *mut c_void;
     let record = sys::VTDecompressionOutputCallbackRecord {
@@ -721,7 +709,6 @@ fn create_vt_session(
         unsafe { (vt.cf_release)(hw_spec) };
     }
     unsafe { (vt.cf_release)(dest_attrs) };
-    unsafe { (vt.cf_release)(pixel_fmt_num) };
 
     if status != K_OS_STATUS_NO_ERROR {
         Err(vt_error("VTDecompressionSessionCreate", status))
@@ -865,7 +852,7 @@ struct Held {
     period: u64,
     poc: i64,
     seq: i64,
-    frame: VideoFrame,
+    frame: Frame,
     shape: Shape,
 }
 
@@ -1237,8 +1224,11 @@ pub struct NalVtDecoder {
     latest_dts: Option<i64>,
     dts_timeline: bool,
     next_seq: i64,
-    output_queue: VecDeque<(VideoFrame, Shape)>,
+    output_queue: VecDeque<(Frame, Shape)>,
     flushed: bool,
+    /// The consumer accepts pixel buffers
+    /// (`CodecParameters::accepted_surfaces`).
+    surfaces: bool,
     /// Hardware-acceleration policy from `options["hardware"]`.
     hw_mode: Option<HardwareMode>,
     /// Stream-level output description and its change generation.
@@ -1290,6 +1280,7 @@ impl NalVtDecoder {
             next_seq: 0,
             output_queue: VecDeque::new(),
             flushed: false,
+            surfaces: surface::asked_for(params),
             hw_mode: params.options.get("hardware").and_then(parse_hardware_mode),
             shape: ShapeTracker::new(params.codec_id.clone()),
         };
@@ -1478,7 +1469,12 @@ impl NalVtDecoder {
         } else {
             self.hw_mode
         };
-        let session = match create_vt_session(vt, fmt_desc, request, &self.state, hw_mode) {
+        let surfaces = self.surfaces
+            && self
+                .target
+                .is_some_and(|label| surface::can_hand_over(vt, request, label));
+        let session = create_vt_session(vt, fmt_desc, request, surfaces, &self.state, hw_mode);
+        let session = match session {
             Ok(s) => s,
             Err(e) => {
                 unsafe { (vt.cf_release)(fmt_desc) };
@@ -1611,7 +1607,13 @@ impl NalVtDecoder {
         }
         for (f, native, (width, height), seq) in arrived {
             let target = self.target.unwrap_or(native);
-            let Some(mut frame) = pixbuf::deliver_as(f, native, target) else {
+            let seq = seq.unwrap_or(-1);
+            let meta = self.pending.remove(&seq).unwrap_or(Submitted {
+                period: self.period,
+                poc: None,
+                pts: None,
+            });
+            let Some(frame) = surface::deliver(f, native, target, meta.pts) else {
                 if let Ok(mut g) = self.state.lock() {
                     g.error = Some(format!(
                         "VideoToolbox delivered {native:?} frames but the stream is labelled {target:?}"
@@ -1625,13 +1627,6 @@ impl NalVtDecoder {
                 pixel_format: target,
                 color: self.color,
             };
-            let seq = seq.unwrap_or(-1);
-            let meta = self.pending.remove(&seq).unwrap_or(Submitted {
-                period: self.period,
-                poc: None,
-                pts: None,
-            });
-            frame.pts = meta.pts;
             match meta.poc {
                 Some(poc) => {
                     let at = self
@@ -1678,7 +1673,7 @@ impl NalVtDecoder {
             while self
                 .held
                 .first()
-                .and_then(|h| h.frame.pts)
+                .and_then(|h| h.frame.pts())
                 .is_some_and(|pts| pts <= dts)
             {
                 self.release(1);
@@ -1866,7 +1861,7 @@ impl Decoder for NalVtDecoder {
                 return Ok(Frame::StreamParams(Box::new(p)));
             }
             if let Some((f, _)) = self.output_queue.pop_front() {
-                return Ok(Frame::Video(f));
+                return Ok(f);
             }
         }
         if let Some(e) = self.take_error() {

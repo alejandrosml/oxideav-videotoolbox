@@ -460,6 +460,10 @@ pub type FnCVPixelBufferIsPlanar = unsafe extern "C" fn(pixel_buffer: CVPixelBuf
 pub type FnCVPixelBufferGetBaseAddress =
     unsafe extern "C" fn(pixel_buffer: CVPixelBufferRef) -> *mut c_void;
 
+/// The buffer's `IOSurfaceRef`, null when it has none. Not retained.
+pub type FnCVPixelBufferGetIOSurface =
+    unsafe extern "C" fn(pixel_buffer: CVPixelBufferRef) -> *mut c_void;
+
 pub type FnCVPixelBufferGetBytesPerRow =
     unsafe extern "C" fn(pixel_buffer: CVPixelBufferRef) -> usize;
 
@@ -605,6 +609,9 @@ pub struct Vtable {
     /// never matches, and the request is silently ignored). Never
     /// release this.
     pub cv_pixel_format_type_key: CFTypeRef,
+    /// What it takes to ask for pixel buffers the GPU can share, when the
+    /// system has all of it.
+    pub cv_surfaces: Option<SurfaceSymbols>,
     pub cf_release: FnCFRelease,
     pub cf_retain: FnCFRetain,
     // Keep libraries alive
@@ -620,6 +627,17 @@ pub struct Vtable {
 // vtable are already `extern "C" fn` and therefore Send + Sync.
 unsafe impl Send for Vtable {}
 unsafe impl Sync for Vtable {}
+
+/// Core Video symbols for `IOSurface`-backed, Metal-compatible pixel
+/// buffers. The keys are exported `CFStringRef` constants, like
+/// [`Vtable::cv_pixel_format_type_key`]; never release them.
+pub struct SurfaceSymbols {
+    /// `kCVPixelBufferIOSurfacePropertiesKey`
+    pub io_surface_properties_key: CFTypeRef,
+    /// `kCVPixelBufferMetalCompatibilityKey`
+    pub metal_compatibility_key: CFTypeRef,
+    pub get_io_surface: FnCVPixelBufferGetIOSurface,
+}
 
 /// Process-wide cache. `OnceLock` so concurrent first calls collapse
 /// to a single load. Stored as `Result` so the dlopen failure surface
@@ -913,6 +931,28 @@ fn load_vtable() -> Result<Vtable, String> {
             // exported `CFStringRef` constant variable; same shape as the
             // booleans.
             unsafe { *p }
+        },
+        // SAFETY: as for the symbols above. Optional: without them the
+        // decoders deliver copies.
+        cv_surfaces: unsafe {
+            let key = |name| {
+                cv.get::<*const CFTypeRef>(name)
+                    .ok()
+                    .map(|p| *p.into_inner())
+            };
+            let get = cv.get::<FnCVPixelBufferGetIOSurface>("CVPixelBufferGetIOSurface");
+            match (
+                key("kCVPixelBufferIOSurfacePropertiesKey"),
+                key("kCVPixelBufferMetalCompatibilityKey"),
+                get.ok().map(|f| f.into_inner()),
+            ) {
+                (Some(io_surface), Some(metal), Some(get_io_surface)) => Some(SurfaceSymbols {
+                    io_surface_properties_key: io_surface,
+                    metal_compatibility_key: metal,
+                    get_io_surface,
+                }),
+                _ => None,
+            }
         },
         cf_release: sym!(cf, "CFRelease", FnCFRelease),
         cf_retain: sym!(cf, "CFRetain", FnCFRetain),
@@ -1225,14 +1265,22 @@ pub unsafe fn cf_array(vt: &Vtable, elements: &[CFTypeRef]) -> CFArrayRef {
 /// the returned dictionary when done (and still owns `key` / `value` —
 /// the dictionary takes its own retains).
 pub unsafe fn cf_dict1(vt: &Vtable, key: CFTypeRef, value: CFTypeRef) -> CFDictionaryRef {
-    let keys: [*const c_void; 1] = [key as *const c_void];
-    let vals: [*const c_void; 1] = [value as *const c_void];
+    unsafe { cf_dict(vt, &[(key, value)]) }
+}
+
+/// [`cf_dict1`] for any number of `(key, value)` entries.
+///
+/// # Safety
+/// As for [`cf_dict1`], for every entry.
+pub unsafe fn cf_dict(vt: &Vtable, entries: &[(CFTypeRef, CFTypeRef)]) -> CFDictionaryRef {
+    let keys: Vec<*const c_void> = entries.iter().map(|e| e.0 as *const c_void).collect();
+    let vals: Vec<*const c_void> = entries.iter().map(|e| e.1 as *const c_void).collect();
     unsafe {
         (vt.cf_dict_create)(
             std::ptr::null_mut(),
             keys.as_ptr(),
             vals.as_ptr(),
-            1,
+            entries.len() as i64,
             vt.cf_type_dict_key_callbacks,
             vt.cf_type_dict_value_callbacks,
         )

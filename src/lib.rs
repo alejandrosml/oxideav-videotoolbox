@@ -134,6 +134,8 @@ pub mod encoder;
 pub mod nalparse;
 #[cfg(feature = "registry")]
 mod shape;
+#[cfg(feature = "registry")]
+mod surface;
 
 #[doc(hidden)] // CVPixelBuffer ⇄ VideoFrame plumbing shared by the decoders
 #[cfg(feature = "registry")]

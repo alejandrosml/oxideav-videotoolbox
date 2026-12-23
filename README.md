@@ -219,6 +219,20 @@ without saying so, and that software is not always exact:
   stays within 3 of the reference. The bridge still offers both; use
   `--no-hwaccel` where exact pictures matter.
 
+### Pictures left in their pixel buffer
+
+When `CodecParameters::accepted_surfaces` lists
+`SurfaceKind::CvPixelBuffer`, the decoders ask for `IOSurface`-backed,
+Metal-compatible buffers and return each picture as a `Frame::Surface`
+holding the `CVPixelBuffer` itself, retained until the last clone of the
+frame is dropped, instead of copying it (the `surface` module).
+`to_video_frame` makes the copy on demand, byte for byte the frame
+returned without the request, also after the decoder is gone. Labels,
+order, output description and shape changes are the same either way.
+Pictures are still copied when the label is one of the two layouts
+derived in software (4:1:1, 4:4:0) or a buffer turns out to have no
+`IOSurface`.
+
 ### Output description and mid-stream shape changes
 
 Every decoder implements the core output-description contract:

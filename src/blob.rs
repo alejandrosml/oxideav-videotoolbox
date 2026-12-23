@@ -29,6 +29,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
 use oxideav_bitstream::vp9::Vp9UncompressedHeader;
@@ -46,9 +47,9 @@ use crate::encoder::{
 use crate::nalparse::layout_label;
 use crate::pixbuf;
 use crate::shape::{Shape, ShapeTracker};
+use crate::surface;
 use crate::sys::{
-    self, CMSampleTimingInfo, CMTime, K_CV_PIXEL_BUFFER_LOCK_FLAGS_READ_ONLY, K_OS_STATUS_NO_ERROR,
-    cf_number_i32, cf_string,
+    self, CMSampleTimingInfo, CMTime, K_OS_STATUS_NO_ERROR, cf_number_i32, cf_string,
 };
 
 // ─────────────────────────── libc shim ────────────────────────────────────────
@@ -71,9 +72,10 @@ unsafe fn libc_free(ptr: *mut c_void) {
 
 struct DecCallbackState {
     /// Decoded frames with the label of the layout VideoToolbox handed
-    /// back and the buffer's `(width, height)` (see
-    /// `pixbuf::pixel_buffer_to_frame`).
-    frames: VecDeque<(VideoFrame, PixelFormat, (u32, u32))>,
+    /// back and the buffer's `(width, height)` (see `surface::capture`).
+    frames: VecDeque<(Frame, PixelFormat, (u32, u32))>,
+    /// Keep the pixel buffers instead of copying them.
+    surfaces: bool,
     error: Option<String>,
     /// Status saying the session is gone (see `sys::is_session_lost`).
     lost: Option<i32>,
@@ -83,6 +85,7 @@ impl DecCallbackState {
     fn new() -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             frames: VecDeque::new(),
+            surfaces: false,
             error: None,
             lost: None,
         }))
@@ -95,7 +98,8 @@ unsafe extern "C" fn dec_callback(
     status: i32,
     _info_flags: u32,
     image_buffer: sys::CVImageBufferRef,
-    presentation_time_stamp: CMTime,
+    // The caller's own time is put on the frame in `pull_frames_as`.
+    _presentation_time_stamp: CMTime,
     _presentation_duration: CMTime,
 ) {
     let state_ptr = output_callback_ref_con as *const Mutex<DecCallbackState>;
@@ -116,9 +120,9 @@ unsafe extern "C" fn dec_callback(
         ));
         return;
     }
-    if image_buffer.is_null() {
+    let Some(image_buffer) = NonNull::new(image_buffer) else {
         return;
-    }
+    };
 
     let vt = match sys::vtable() {
         Ok(v) => v,
@@ -128,32 +132,8 @@ unsafe extern "C" fn dec_callback(
         }
     };
 
-    let ret = unsafe { (vt.cv_pb_lock)(image_buffer, K_CV_PIXEL_BUFFER_LOCK_FLAGS_READ_ONLY) };
-    if ret != 0 {
-        guard.error = Some(format!(
-            "CVPixelBufferLockBaseAddress: {}",
-            sys::describe_os_status(ret)
-        ));
-        return;
-    }
-
-    let frame = unsafe { pixbuf::pixel_buffer_to_frame(vt, image_buffer) };
-
-    unsafe { (vt.cv_pb_unlock)(image_buffer, K_CV_PIXEL_BUFFER_LOCK_FLAGS_READ_ONLY) };
-
-    match frame {
-        Ok((mut f, label, dims)) => {
-            // Recover the presentation timestamp VT hands back for this
-            // frame. `submit_frame` wraps `packet.pts` (or a sequential
-            // decode-order counter when the packet carried none) in a
-            // timescale-1 000 000 CMTime, and VT returns that same time
-            // here in presentation order, so `value` is the caller's own
-            // PTS number.
-            f.pts = presentation_time_stamp
-                .is_valid()
-                .then_some(presentation_time_stamp.value);
-            guard.frames.push_back((f, label, dims));
-        }
+    match unsafe { surface::capture(vt, image_buffer, guard.surfaces) } {
+        Ok(picture) => guard.frames.push_back(picture),
         Err(e) => guard.error = Some(e),
     }
 }
@@ -1720,10 +1700,10 @@ pub struct BlobDecoder {
     session: sys::VTDecompressionSessionRef,
     fmt_desc: sys::CMVideoFormatDescriptionRef,
     state: Arc<Mutex<DecCallbackState>>,
-    output_queue: VecDeque<(VideoFrame, Shape)>,
+    output_queue: VecDeque<(Frame, Shape)>,
     /// The last reference picture of an MPEG-2 stream: it is shown after the B-pictures that follow it in decode order,
     /// that is when the next reference picture arrives.
-    held: Option<(VideoFrame, Shape)>,
+    held: Option<(Frame, Shape)>,
     /// An MPEG-2 field picture whose frame may not be complete yet, with
     /// its unit and timestamp.
     first_field: Option<(FieldPicture, Vec<u8>, Option<i64>)>,
@@ -1732,6 +1712,9 @@ pub struct BlobDecoder {
     resync: bool,
     pts_counter: i64,
     flushed: bool,
+    /// The consumer accepts pixel buffers
+    /// (`CodecParameters::accepted_surfaces`).
+    surfaces: bool,
     /// Hardware-acceleration policy from `options["hardware"]`.
     hw_mode: Option<HardwareMode>,
     /// Stream-level output description and its change generation.
@@ -1821,6 +1804,7 @@ impl BlobDecoder {
             resync: false,
             pts_counter: 0,
             flushed: false,
+            surfaces: surface::asked_for(params),
             hw_mode: params.options.get("hardware").and_then(parse_hardware_mode),
             shape,
         };
@@ -1851,20 +1835,17 @@ impl BlobDecoder {
         )?;
 
         // Destination attributes: the pixel format negotiated for the
-        // target label (`pixbuf::request_for_label`), keyed by the
-        // framework's own `kCVPixelBufferPixelFormatTypeKey` so the
-        // request is honoured.
-        let (fourcc, _) = self
+        // target label (`pixbuf::request_for_label`), in buffers the GPU
+        // can share when the consumer takes those.
+        let (fourcc, native) = self
             .request
             .unwrap_or((pixbuf::FOURCC_420V, PixelFormat::Yuv420P));
-        let pixel_fmt_num = unsafe { cf_number_i32(vt, fourcc as i32) };
-        let dest_attrs = unsafe {
-            sys::cf_dict1(
-                vt,
-                vt.cv_pixel_format_type_key,
-                pixel_fmt_num as sys::CFTypeRef,
-            )
-        };
+        let surfaces =
+            self.surfaces && surface::can_hand_over(vt, fourcc, self.target.unwrap_or(native));
+        if let Ok(mut g) = self.state.lock() {
+            g.surfaces = surfaces;
+        }
+        let dest_attrs = unsafe { surface::destination_attributes(vt, fourcc, surfaces) };
 
         let state_raw = Arc::as_ptr(&self.state) as *mut c_void;
         let record = sys::VTDecompressionOutputCallbackRecord {
@@ -1897,7 +1878,6 @@ impl BlobDecoder {
                 (vt.cf_release)(hw_spec);
             }
             (vt.cf_release)(dest_attrs);
-            (vt.cf_release)(pixel_fmt_num);
         }
 
         if status != K_OS_STATUS_NO_ERROR {
@@ -2223,10 +2203,8 @@ impl BlobDecoder {
         };
         while let Some((f, native, (width, height))) = g.frames.pop_front() {
             let target = self.target.unwrap_or(native);
-            match pixbuf::deliver_as(f, native, target) {
-                Some(mut frame) => {
-                    // Not the filler stamp of a unit without one.
-                    frame.pts = pts;
+            match surface::deliver(f, native, target, pts) {
+                Some(frame) => {
                     let shape = Shape {
                         width,
                         height,
@@ -2445,7 +2423,7 @@ impl Decoder for BlobDecoder {
                 return Ok(Frame::StreamParams(Box::new(p)));
             }
             if let Some((f, _)) = self.output_queue.pop_front() {
-                return Ok(Frame::Video(f));
+                return Ok(f);
             }
         }
         if let Some(e) = self.take_error() {
